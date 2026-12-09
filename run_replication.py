@@ -1,4 +1,8 @@
-"""Replicate Table 1 and Figure 2 of Lyons, Nejad & Perez Arribas (2019)."""
+"""Replicate Table 1 and Figure 2 of Lyons, Nejad & Perez Arribas (2019).
+
+This is a single run (seed 2026), so its numbers differ slightly from the
+5-seed means printed by run_extension.py; the report should say which is which.
+"""
 import json
 import numpy as np
 import matplotlib
@@ -6,6 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import sigpricing as sp
 
+sp.check_known_indices()
 rng = np.random.default_rng(2026)
 N_TRAIN = 10_000      # Black-Scholes paths for regression 1 (paper: 10,000)
 N_MC = 100_000        # Monte Carlo paths for "market" prices
@@ -17,6 +22,8 @@ F_vanilla = sp.make_specs(rng, vanilla_only=True)  # 100 traded vanillas
 G_test = sp.make_specs(rng)                        # 100 new exotics to price
 all_specs = F_mixed + F_vanilla + G_test
 iF = slice(0, 100); iV = slice(100, 200); iG = slice(200, 300)
+# positions (within G_test) of the test options that are not Europeans
+jG_exo = np.array([i for i, s in enumerate(G_test) if sp.spec_family(s) != "european"])
 
 # ---- regression 1: recipes from Black-Scholes paths ------------------------
 X_bs = sp.sim_black_scholes(N_TRAIN, rng)
@@ -60,10 +67,14 @@ for ax, (name, model) in zip(axes, sp.MODELS.items()):
         "Oracle E (true)": E_true,
     }
     res = {k: sp.metrics(L_G @ E, P_G) for k, E in runs.items()}
+    # G_test contains 25 Europeans, which vanilla calibration prices easily;
+    # also report the vanilla-only case on the 75 non-European test options
+    res["Vanillas only (m=100), non-European test"] = sp.metrics(
+        L_G[jG_exo] @ runs["Vanillas only (m=100)"], P_G[jG_exo])
     results["models"][name] = res
     print(f"\n{name}")
     for k, v in res.items():
-        print(f"  {k:24s} R2={v['R2']: .6f}  MSE={v['MSE']:.2e}  MAE={v['MAE']:.2e}")
+        print(f"  {k:42s} R2={v['R2']: .6f}  MSE={v['MSE']:.2e}  MAE={v['MAE']:.2e}")
 
     pred = L_G @ runs["Mixed (m=100)"]
     ax.scatter(pred, P_G, s=10)
