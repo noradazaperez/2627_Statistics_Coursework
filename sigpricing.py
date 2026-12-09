@@ -16,6 +16,7 @@ Pipeline
 Signatures are computed with the public `iisignature` library
 (https://github.com/bottler/iisignature).
 """
+import math
 import numpy as np
 import iisignature
 
@@ -56,6 +57,35 @@ def signatures(X, level=LEVEL, batch=2000):
 
 def sig_dim(level=LEVEL, d=3):
     return (d ** (level + 1) - 1) // (d - 1)   # = 364 for d=3, N=5
+
+
+# ---------------------------------------------------------------------------
+# Coordinates of the expected signature that are known exactly
+# ---------------------------------------------------------------------------
+# iisignature orders each level lexicographically, so the time-only word
+# (1,1,...,1) is the first entry of every level. With the level-0 term
+# prepended, level n starts at index (3^n - 1)/2 = 0, 1, 4, 13, 40, 121.
+#   level 0:                          E = 1
+#   time-only word of length n:       E = T^n / n!    (time is deterministic)
+#   level-1 price words (2) and (3):  E = E[X_T - X_0] = 0   (martingale)
+LEVEL_START = [(3 ** n - 1) // 2 for n in range(LEVEL + 1)]
+KNOWN = np.array(LEVEL_START + [2, 3])
+E_KNOWN = np.array([T ** n / math.factorial(n) for n in range(LEVEL + 1)] + [0.0, 0.0])
+
+
+def check_known_indices():
+    """Check that KNOWN really points at the coordinates described above.
+
+    A constant price path only moves in time, so its signature must equal
+    T^n/n! at the time-only words and 0 everywhere else. For any path, the
+    level-1 lag and lead coordinates must both equal X_T - X_0."""
+    s = signatures(np.ones((1, N_STEPS + 1)))[0]
+    assert np.allclose(s[LEVEL_START], E_KNOWN[:LEVEL + 1]), "time-only words misplaced"
+    rest = np.delete(s, LEVEL_START)
+    assert np.allclose(rest, 0.0), "constant path has non-zero price terms"
+    X = sim_black_scholes(1, np.random.default_rng(0))
+    s = signatures(X)[0]
+    assert np.allclose(s[[2, 3]], X[0, -1] - X[0, 0]), "level-1 price words misplaced"
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +197,11 @@ def make_out_of_family_specs(rng, n_each=25):
     return specs
 
 
+def spec_family(spec):
+    """Payoff family of a contract: 'european', 'uo', 'ui', 'var', 'asian' or 'lookback'."""
+    return "european" if spec[0] in ("call", "put") else spec[0]
+
+
 def mc_prices(model, specs, n, rng, chunk=20000):
     """True prices under a hidden model, by Monte Carlo."""
     tot = np.zeros(len(specs))
@@ -228,6 +263,63 @@ def ridge_cv(L_F, P_F, E0=None, lams=np.logspace(-14, 0, 29), k=5, seed=0):
         cv.append(err)
     best = lams[int(np.argmin(cv))]
     return ridge_to_prior(L_F, P_F, E0, best), best
+
+
+# ---------------------------------------------------------------------------
+# Corrected ridge: known coordinates fixed, remaining columns standardised
+# ---------------------------------------------------------------------------
+# The ridge above penalises every coordinate of E equally. That shrinks the
+# coordinates we know exactly (level 0 = 1, time-only words = T^n/n!, level-1
+# price words = 0) towards 0 or towards the prior, and, because the columns
+# of L_F differ by orders of magnitude across signature levels, one lam
+# penalises some levels far more than others. The functions below fix the
+# known coordinates and standardise the columns of the free ones.
+LAMS_STD = np.logspace(-10, 2, 25)
+
+
+def _ridge_path(A, r, lams):
+    """argmin_d ||A d - r||^2 + lam ||d||^2 for every lam, from a single SVD.
+    lam = 0 gives the minimum-norm least-squares solution."""
+    U, sv, Vt = np.linalg.svd(A, full_matrices=False)
+    tol = sv.max() * max(A.shape) * np.finfo(float).eps if sv.size else 0.0
+    Ur = U.T @ r
+    out = []
+    for lam in lams:
+        f = np.where(sv > tol, sv / (sv ** 2 + lam), 0.0)
+        out.append(Vt.T @ (f * Ur))
+    return out
+
+
+def ridge_fixed_path(L_F, P_F, E0, lams):
+    """Ridge towards E0 with the KNOWN coordinates fixed at E_KNOWN and the
+    free columns of L_F standardised to unit norm. One E per lam."""
+    free = np.setdiff1d(np.arange(L_F.shape[1]), KNOWN)
+    base = np.array(E0, dtype=float)
+    base[KNOWN] = E_KNOWN
+    r = P_F - L_F @ base
+    A = L_F[:, free]
+    s = np.linalg.norm(A, axis=0)
+    s[s == 0] = 1.0
+    Es = []
+    for d in _ridge_path(A / s, r, lams):
+        E = base.copy()
+        E[free] += d / s
+        Es.append(E)
+    return Es
+
+
+def ridge_cv_fixed(L_F, P_F, E0=None, lams=LAMS_STD, k=5, seed=0):
+    """As ridge_cv, but with known coordinates fixed and standardised columns.
+    E0=None shrinks the free coordinates towards 0; otherwise towards E0."""
+    E0 = np.zeros(L_F.shape[1]) if E0 is None else E0
+    folds = np.array_split(np.random.default_rng(seed).permutation(len(P_F)), k)
+    cv = np.zeros(len(lams))
+    for f in folds:
+        tr = np.setdiff1d(np.arange(len(P_F)), f)
+        for j, E in enumerate(ridge_fixed_path(L_F[tr], P_F[tr], E0, lams)):
+            cv[j] += ((L_F[f] @ E - P_F[f]) ** 2).sum()
+    best = lams[int(np.argmin(cv))]
+    return ridge_fixed_path(L_F, P_F, E0, [best])[0], best
 
 
 def metrics(pred, true):
